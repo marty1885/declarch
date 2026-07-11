@@ -1,0 +1,359 @@
+#!/bin/sh
+set -eu
+
+prog=${0##*/}
+manifest=${DECLARCH_MANIFEST:-"$HOME/.archpkgs.md"}
+aur_helper=${DECLARCH_AUR_HELPER:-}
+pacman_conf=${DECLARCH_PACMAN_CONF:-/etc/pacman.conf}
+apply=0
+dry_run=0
+yes=0
+
+usage() {
+	cat <<EOF
+Usage: $prog [options]
+
+Synchronize Arch Linux package install reasons from archpkgs Markdown blocks.
+
+Options:
+  -f, --file PATH       Read PATH instead of ~/.archpkgs.md
+      --aur-helper CMD  Use CMD for AUR package installation (yay, paru, ...)
+      --apply           Actually change the system without asking first
+      --dry-run         Compare only; do not ask to change the system
+      --yes             Pass --noconfirm to pacman/AUR helper where possible
+  -h, --help            Show this help
+
+Environment:
+  DECLARCH_MANIFEST     Default manifest path
+  DECLARCH_AUR_HELPER   Default AUR helper command
+  DECLARCH_PACMAN_CONF  Pacman config path for Color detection
+EOF
+}
+
+die() {
+	msg_error "$*"
+	exit 1
+}
+
+color=0
+if [ -t 1 ] && [ -r "$pacman_conf" ] && grep -Eq '^[[:space:]]*Color([[:space:]]|$)' "$pacman_conf"; then
+	color=1
+fi
+
+blue=
+red=
+reset=
+if [ "$color" -eq 1 ]; then
+	blue=$(printf '\033[1;34m')
+	red=$(printf '\033[1;31m')
+	reset=$(printf '\033[0m')
+fi
+
+msg() {
+	printf '%s::%s %s\n' "$blue" "$reset" "$*"
+}
+
+msg_plain() {
+	printf '%s\n' "$*"
+}
+
+msg_error() {
+	printf '%serror:%s %s\n' "$red" "$reset" "$*" >&2
+}
+
+have() {
+	command -v "$1" >/dev/null 2>&1
+}
+
+need_arch_tools() {
+	have pacman || die "pacman is required"
+	have awk || die "awk is required"
+	have sort || die "sort is required"
+	have comm || die "comm is required"
+}
+
+tmpdir=
+cleanup() {
+	if [ -n "${tmpdir:-}" ] && [ -d "$tmpdir" ]; then
+		rm -rf "$tmpdir"
+	fi
+}
+trap cleanup EXIT HUP INT TERM
+
+while [ "$#" -gt 0 ]; do
+	case $1 in
+		-f|--file)
+			[ "$#" -ge 2 ] || die "$1 requires a path"
+			manifest=$2
+			shift 2
+			;;
+		--aur-helper)
+			[ "$#" -ge 2 ] || die "$1 requires a command"
+			aur_helper=$2
+			shift 2
+			;;
+		--apply)
+			apply=1
+			dry_run=0
+			shift
+			;;
+		--dry-run)
+			apply=0
+			dry_run=1
+			shift
+			;;
+		--yes)
+			yes=1
+			shift
+			;;
+		-h|--help)
+			usage
+			exit 0
+			;;
+		--)
+			shift
+			break
+			;;
+		-*)
+			die "unknown option: $1"
+			;;
+		*)
+			die "unexpected argument: $1"
+			;;
+	esac
+done
+
+need_arch_tools
+[ -f "$manifest" ] || die "manifest not found: $manifest"
+
+if have mktemp; then
+	tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/declarch.XXXXXX")
+else
+	tmpdir=${TMPDIR:-/tmp}/declarch.$$
+	mkdir "$tmpdir" || die "could not create temporary directory: $tmpdir"
+fi
+declared_raw=$tmpdir/declared.raw
+declared=$tmpdir/declared
+installed=$tmpdir/installed
+explicit=$tmpdir/explicit
+declared_installed=$tmpdir/declared-installed
+declared_deps=$tmpdir/declared-deps
+undeclared_explicit=$tmpdir/undeclared-explicit
+missing=$tmpdir/missing
+repo_missing=$tmpdir/repo-missing
+aur_missing=$tmpdir/aur-missing
+unknown_missing=$tmpdir/unknown-missing
+orphaned=$tmpdir/orphaned
+
+awk '
+	BEGIN { in_block = 0 }
+	/^```[[:space:]]*archpkgs[[:space:]]*$/ { in_block = 1; next }
+	/^```[[:space:]]*$/ { if (in_block) in_block = 0; next }
+	in_block {
+		sub(/^[[:space:]]*#.*/, "")
+		sub(/[[:space:]]+#.*/, "")
+		for (i = 1; i <= NF; i++) {
+			if ($i ~ /^[A-Za-z0-9@._+:=-]+$/) print $i
+		}
+	}
+' "$manifest" | sort -u > "$declared_raw"
+
+sed '/^$/d' "$declared_raw" > "$declared"
+
+[ -s "$declared" ] || die "no packages found in archpkgs blocks"
+
+pacman -Qq | sort -u > "$installed"
+pacman -Qqe | sort -u > "$explicit"
+
+comm -12 "$declared" "$installed" > "$declared_installed"
+comm -23 "$declared_installed" "$explicit" > "$declared_deps"
+comm -23 "$declared" "$installed" > "$missing"
+comm -23 "$explicit" "$declared" > "$undeclared_explicit"
+
+: > "$repo_missing"
+: > "$aur_missing"
+: > "$unknown_missing"
+
+aur_package_exists() {
+	pkg=$1
+	have curl || die "curl is required to check AUR packages"
+
+	response=$(curl -fsS --get \
+		--data-urlencode "v=5" \
+		--data-urlencode "type=info" \
+		--data-urlencode "arg[]=$pkg" \
+		https://aur.archlinux.org/rpc/) || die "could not query AUR for package: $pkg"
+
+	resultcount=$(printf '%s\n' "$response" | sed -n 's/.*"resultcount":[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+	[ -n "$resultcount" ] || die "could not parse AUR response for package: $pkg"
+
+	[ "$resultcount" -gt 0 ]
+}
+
+if [ -s "$missing" ]; then
+	while IFS= read -r pkg; do
+		if pacman -Si "$pkg" >/dev/null 2>&1; then
+			printf '%s\n' "$pkg" >> "$repo_missing"
+		elif aur_package_exists "$pkg"; then
+			printf '%s\n' "$pkg" >> "$aur_missing"
+		else
+			printf '%s\n' "$pkg" >> "$unknown_missing"
+		fi
+	done < "$missing"
+fi
+
+if [ -s "$unknown_missing" ]; then
+	msg_error "declared packages not found in configured repos or AUR:"
+	awk '{ print "  " $0 }' "$unknown_missing" >&2
+	die "remove unknown packages from the manifest or fix their package names"
+fi
+
+msg "Manifest: $manifest"
+msg_plain ""
+msg_plain "Declared packages: $(wc -l < "$declared" | tr -d ' ')"
+msg_plain "Already installed declared packages: $(wc -l < "$declared_installed" | tr -d ' ')"
+msg_plain "Declared packages installed as dependencies: $(wc -l < "$declared_deps" | tr -d ' ')"
+msg_plain "Missing repo packages: $(wc -l < "$repo_missing" | tr -d ' ')"
+msg_plain "Missing AUR packages: $(wc -l < "$aur_missing" | tr -d ' ')"
+msg_plain "Installed explicit packages not declared: $(wc -l < "$undeclared_explicit" | tr -d ' ')"
+msg_plain ""
+
+print_list() {
+	label=$1
+	file=$2
+	if [ -s "$file" ]; then
+		msg "$label"
+		awk '
+			BEGIN {
+				indent = "  "
+				limit = 78
+				line = indent
+			}
+			{
+				pkg = $0
+				if (line == indent) {
+					line = line pkg
+				} else if (length(line) + 1 + length(pkg) <= limit) {
+					line = line " " pkg
+				} else {
+					print line
+					line = indent pkg
+				}
+			}
+			END {
+				if (line != indent) print line
+			}
+		' "$file"
+		msg_plain ""
+	fi
+}
+
+run_packages() {
+	file=$1
+	shift
+	[ -s "$file" ] || return 0
+
+	set -- "$@" $(tr '\n' ' ' < "$file")
+	"$@"
+}
+
+if [ "$apply" -ne 1 ]; then
+	print_list "Would mark explicit:" "$declared_deps"
+	print_list "Would install from repos:" "$repo_missing"
+	print_list "Would install with AUR helper:" "$aur_missing"
+	print_list "Outside profile; would be demoted and removed if unused:" "$undeclared_explicit"
+
+	if [ ! -s "$declared_deps" ] && [ ! -s "$repo_missing" ] && [ ! -s "$aur_missing" ] && [ ! -s "$undeclared_explicit" ]; then
+		msg "System matches profile."
+		msg_plain ""
+	fi
+
+	if [ "$dry_run" -eq 1 ]; then
+		msg "No changes made."
+		exit 0
+	fi
+
+	printf '%s::%s Proceed with changes? [y/N] ' "$blue" "$reset"
+	read answer || answer=
+	case $answer in
+		y|Y|yes|YES|Yes)
+			apply=1
+			;;
+		*)
+			msg "No changes made."
+			exit 0
+			;;
+	esac
+fi
+
+print_list "Will mark explicit:" "$declared_deps"
+print_list "Will install from repos:" "$repo_missing"
+print_list "Will install with AUR helper:" "$aur_missing"
+print_list "Will mark as dependencies:" "$undeclared_explicit"
+
+pacman_yes=
+if [ "$yes" -eq 1 ]; then
+	pacman_yes=--noconfirm
+fi
+
+sudo_cmd=
+if [ "$apply" -eq 1 ] && [ "$(id -u)" -ne 0 ]; then
+	have sudo || die "sudo is required when not running as root"
+	sudo_cmd=sudo
+fi
+
+if [ "$apply" -eq 1 ]; then
+	msg "Upgrading system packages..."
+	$sudo_cmd pacman -Syu $pacman_yes
+fi
+
+if [ -s "$aur_missing" ] && [ -z "$aur_helper" ]; then
+	for candidate in paru yay; do
+		if have "$candidate"; then
+			aur_helper=$candidate
+			break
+		fi
+	done
+fi
+
+if [ -s "$aur_missing" ] && [ -z "$aur_helper" ]; then
+	die "some missing packages are not in configured repos; pass --aur-helper or remove them from the manifest"
+fi
+
+if [ -s "$repo_missing" ]; then
+	msg "Installing repo packages..."
+	run_packages "$repo_missing" $sudo_cmd pacman -S --needed $pacman_yes
+fi
+
+if [ -s "$aur_missing" ]; then
+	msg "Installing AUR packages with $aur_helper..."
+	run_packages "$aur_missing" "$aur_helper" -S --needed $pacman_yes
+fi
+
+pacman -Qq | sort -u > "$installed"
+pacman -Qqe | sort -u > "$explicit"
+comm -12 "$declared" "$installed" > "$declared_installed"
+comm -23 "$declared_installed" "$explicit" > "$declared_deps"
+
+if [ -s "$declared_deps" ]; then
+	msg "Marking declared installed packages as explicit..."
+	run_packages "$declared_deps" $sudo_cmd pacman -D --asexplicit
+fi
+
+pacman -Qqe | sort -u > "$explicit"
+comm -23 "$explicit" "$declared" > "$undeclared_explicit"
+
+if [ -s "$undeclared_explicit" ]; then
+	msg "Marking undeclared explicit packages as dependencies..."
+	run_packages "$undeclared_explicit" $sudo_cmd pacman -D --asdeps
+fi
+
+pacman -Qdtq | sort -u > "$orphaned" || :
+if [ -s "$orphaned" ]; then
+	msg "Removing unused dependencies..."
+	run_packages "$orphaned" $sudo_cmd pacman -Rns $pacman_yes
+else
+	msg "No unused dependencies to remove."
+fi
+
+msg "Done."
